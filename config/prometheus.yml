@@ -1,0 +1,15 @@
+# Prometheus scrapes nothing on other servers: every server's agent pushes its
+# metrics here (remote write, --web.enable-remote-write-receiver in compose.yaml),
+# through nginx with that server's credentials. Retention is set in compose.yaml.
+#
+# Alerts are Grafana's (config/grafana/provisioning/alerting), so there are no
+# rule files or Alertmanager here.
+
+global:
+  scrape_interval: 60s
+
+scrape_configs:
+  # Prometheus's own health: samples received, storage used.
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

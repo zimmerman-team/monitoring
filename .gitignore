@@ -1,2 +1,4 @@
-/.data
+# Env files hold secrets. On servers they live in /opt/monitoring, not in the checkout.
 .env
+.env.agent
+.DS_Store

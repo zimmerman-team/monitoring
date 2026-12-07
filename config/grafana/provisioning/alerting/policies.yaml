@@ -1,0 +1,12 @@
+# Every alert goes to Slack. One message per alert and server; a firing alert
+# is repeated every 4 hours until it's resolved or silenced in Grafana.
+
+apiVersion: 1
+
+policies:
+  - orgId: 1
+    receiver: slack
+    group_by: ["grafana_folder", "alertname", "server"]
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 4h

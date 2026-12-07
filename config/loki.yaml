@@ -1,0 +1,65 @@
+# Loki as one process, storing everything on the server's disk (the loki_data
+# volume). The old stack used MinIO for storage; its image can't be pulled any more.
+#
+# One tenant for everyone: nginx checks each agent's credentials before a push
+# reaches Loki, and Loki itself is only published on 127.0.0.1.
+# Run with -config.expand-env=true, so ${VAR:-default} comes from compose.yaml.
+
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  log_level: warn
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  replication_factor: 1
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: "2026-11-01"
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+# Deletes logs older than LOKI_RETENTION.
+compactor:
+  working_directory: /loki/compactor
+  compaction_interval: 10m
+  retention_enabled: true
+  retention_delete_delay: 2h
+  delete_request_store: filesystem
+
+limits_config:
+  retention_period: ${LOKI_RETENTION:-30d}
+  # An agent that was cut off sends what it buffered when it's back; anything
+  # older than this is dropped.
+  reject_old_samples: true
+  reject_old_samples_max_age: 7d
+  # Per tenant, so for all servers together.
+  ingestion_rate_mb: 8
+  ingestion_burst_size_mb: 16
+  # Lets Grafana show how many log lines match, over time.
+  volume_enabled: true
+
+query_range:
+  results_cache:
+    cache:
+      embedded_cache:
+        enabled: true
+        max_size_mb: 100
+
+analytics:
+  reporting_enabled: false

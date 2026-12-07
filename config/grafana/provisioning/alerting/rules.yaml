@@ -1,0 +1,246 @@
+# The alerts, checked every minute. They go to Slack (policies.yaml).
+#
+# Every query returns one series per thing that's wrong; condition C fires on it.
+# The metrics come from each server's agent (agents/config.alloy):
+#   up{job="node"}        1 while the agent sends this server's metrics
+#   node_filesystem_*     disk space, per filesystem
+#   container_*           per running container, from cAdvisor; only containers
+#                         started by Docker Compose have a `service` label
+#   {job="journal"}       each server's systemd journal, in Loki
+#
+# Templates use .Labels and .Values, not $labels: Grafana fills in $NAME from its
+# environment in provisioning files.
+
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: servers
+    folder: Alerts
+    interval: 1m
+    rules:
+      - uid: server-not-reporting
+        title: Server not reporting
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # Servers that sent metrics in the last day, but none in the last 2 minutes.
+              expr: >-
+                group by (server) (max_over_time(up{job="node"}[1d]))
+                unless on (server)
+                (max_over_time(up{job="node"}[2m]) == 1)
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+        # No result means every server is reporting.
+        noDataState: OK
+        execErrState: Error
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ .Labels.server }} has sent no metrics for 5 minutes"
+          description: >-
+            The server is down, can't reach the monitoring server, or its agent
+            stopped (make agent-ps on the server). A server that was shut down on
+            purpose stops alerting after a day; silence it until then.
+
+      - uid: disk-almost-full
+        title: Disk almost full
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # Percent used, per filesystem.
+              expr: >-
+                100 * (1 - min by (server, mountpoint) (
+                  node_filesystem_avail_bytes{job="node", fstype!~"tmpfs|ramfs|vfat|squashfs|overlay|fuse.*"}
+                  / node_filesystem_size_bytes{job="node", fstype!~"tmpfs|ramfs|vfat|squashfs|overlay|fuse.*"}
+                ))
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [85]}
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            {{ .Labels.server }}: {{ .Labels.mountpoint }} is
+            {{ printf "%.0f" (index .Values "A").Value }}% full
+          description: >-
+            Over 85% used. Docker images and logs are the usual suspects
+            (docker system df on the server).
+
+      - uid: disk-full
+        title: Disk full
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: >-
+                100 * (1 - min by (server, mountpoint) (
+                  node_filesystem_avail_bytes{job="node", fstype!~"tmpfs|ramfs|vfat|squashfs|overlay|fuse.*"}
+                  / node_filesystem_size_bytes{job="node", fstype!~"tmpfs|ramfs|vfat|squashfs|overlay|fuse.*"}
+                ))
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [95]}
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: >-
+            {{ .Labels.server }}: {{ .Labels.mountpoint }} is
+            {{ printf "%.0f" (index .Values "A").Value }}% full
+          description: >-
+            Over 95% used. Databases and Docker stop working when it's full.
+
+      - uid: container-down
+        title: Container down
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # Compose containers that ran in the last hour but not in the last
+              # 2 minutes, on servers that are still reporting. A deploy replaces
+              # a container under the same name, so it doesn't count.
+              expr: >-
+                (
+                  group by (server, compose_project, service, container) (
+                    max_over_time(container_last_seen{service!=""}[1h])
+                  )
+                  unless on (server, container)
+                  max_over_time(container_last_seen{service!=""}[2m])
+                )
+                and on (server)
+                (max_over_time(up{job="node"}[2m]) == 1)
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+        noDataState: OK
+        execErrState: Error
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ .Labels.server }}: {{ .Labels.container }} isn't running"
+          description: >-
+            It stopped, crashed without restarting, or was removed. After a
+            make down on purpose this fires for up to an hour; silence it.
+
+      - uid: container-restarting
+        title: Container restarting
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 900, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # A restart keeps the container (same id) and changes its start
+              # time. A deploy creates a new container instead (new id), so it
+              # doesn't count. A container that crashes again within seconds is
+              # mostly not running, so the agent rarely sees it: "Container down"
+              # covers that.
+              expr: >-
+                max by (server, compose_project, service, container) (
+                  changes(container_start_time_seconds{service!=""}[15m])
+                )
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [1]}
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            {{ .Labels.server }}: {{ .Labels.container }} restarted
+            {{ printf "%.0f" (index .Values "A").Value }} times in 15 minutes
+          description: >-
+            Its logs say why: in Grafana, Explore > Loki,
+            {container="{{ .Labels.container }}"}.
+
+      - uid: out-of-memory-kill
+        title: Out of memory kill
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: loki
+            model:
+              refId: A
+              queryType: instant
+              # The kernel's own message, in each server's journal. A container
+              # over its memory limit (BACKEND_MEMORY_LIMIT, say) is killed this
+              # way, then restarted by Docker.
+              expr: >-
+                sum by (server) (
+                  count_over_time({job="journal", identifier="kernel"} |~ "(?i)out of memory: killed process" [10m])
+                )
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ .Labels.server }}: the kernel killed a process for lack of memory"
+          description: >-
+            The kernel's message names the process: in Grafana, Explore > Loki,
+            {server="{{ .Labels.server }}", job="journal", identifier="kernel"} |= "Killed process".

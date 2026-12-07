@@ -1,0 +1,57 @@
+# The monitoring agent: Grafana Alloy, one container per server (the monitoring
+# server too), whatever environments run there. What it collects is in config.alloy.
+#
+# Run it through the Makefile, with the env file .env.agent (see .env.example):
+#   make agent-up ENV_DIR=/opt/monitoring
+#
+# - Host network, so the host's network numbers are right. Nothing is published:
+#   Alloy's UI listens on 127.0.0.1:12345 only.
+# - Everything from the host is mounted read-only. The Docker socket still lets
+#   Alloy do anything Docker can, so treat this container like root.
+# - cgroup: host and pid: host let the built-in cAdvisor see every container,
+#   and read each one's network counters through its process.
+
+services:
+  alloy:
+    image: grafana/alloy:v1.22.0
+    command:
+      - run
+      - --server.http.listen-addr=127.0.0.1:12345
+      - --storage.path=/var/lib/alloy/data
+      - --disable-reporting
+      - /etc/alloy/config.alloy
+    environment:
+      SERVER_NAME: ${SERVER_NAME:?}
+      PROJECT: ${PROJECT:?}
+      MONITORING_URL: ${MONITORING_URL:?}
+      AGENT_PASSWORD: ${AGENT_PASSWORD:?}
+    network_mode: host
+    cgroup: host
+    pid: host
+    volumes:
+      - ./config.alloy:/etc/alloy/config.alloy:ro
+      # Where each log file and container was read up to, and metrics not sent yet.
+      - alloy_data:/var/lib/alloy/data
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/log/nginx:/var/log/nginx:ro
+      - /var/log/journal:/var/log/journal:ro
+      - /etc/machine-id:/etc/machine-id:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      # Disk space per filesystem. A disk mounted later shows up after make agent-up.
+      - /:/host/root:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: ${ALLOY_MEMORY_LIMIT:-512M}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  alloy_data:

@@ -1,0 +1,27 @@
+# Grafana reads Loki and Prometheus over the compose network. Their query APIs
+# aren't reachable from outside the server: only through Grafana.
+# The uids are fixed so dashboards and alert rules can refer to them.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      # The agents' scrape interval.
+      timeInterval: 30s
+
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    editable: false
+    jsonData:
+      maxLines: 1000

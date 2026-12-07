@@ -1,0 +1,256 @@
+// The monitoring agent (Grafana Alloy): one per server, whatever runs there.
+//
+// It reads this server's logs and metrics and pushes them to the monitoring
+// server over HTTPS, with this server's own credentials. It only makes outgoing
+// connections; its one listener, Alloy's own UI, is on 127.0.0.1:12345.
+//
+// Every log stream and metric gets two labels from .env.agent:
+//   server   this machine (SERVER_NAME), also its username on the monitoring server
+//   project  dx, aida, tgf, website or monitoring (PROJECT)
+// Container logs and metrics also get, from Docker Compose's own labels:
+//   compose_project  dx-test, dx-staging, ...
+//   service          server, backend, ...
+//   container        dx-staging-server-1, ...
+
+// =========================================================== where it all goes
+
+loki.write "central" {
+	endpoint {
+		url = sys.env("MONITORING_URL") + "/loki/api/v1/push"
+
+		basic_auth {
+			username = sys.env("SERVER_NAME")
+			password = sys.env("AGENT_PASSWORD")
+		}
+	}
+
+	external_labels = {
+		server  = sys.env("SERVER_NAME"),
+		project = sys.env("PROJECT"),
+	}
+}
+
+prometheus.remote_write "central" {
+	endpoint {
+		url = sys.env("MONITORING_URL") + "/prometheus/api/v1/write"
+
+		basic_auth {
+			username = sys.env("SERVER_NAME")
+			password = sys.env("AGENT_PASSWORD")
+		}
+	}
+
+	external_labels = {
+		server  = sys.env("SERVER_NAME"),
+		project = sys.env("PROJECT"),
+	}
+}
+
+// ======================================================================= logs
+
+// Every log source goes through here. On its first start the agent reads all
+// the logs Docker still keeps; Loki refuses lines older than a week
+// (config/loki.yaml), so they're dropped before they're sent.
+loki.process "central" {
+	forward_to = [loki.write.central.receiver]
+
+	stage.drop {
+		older_than          = "168h"
+		drop_counter_reason = "too_old"
+	}
+}
+
+// ---------------------------------------- every container's stdout and stderr
+
+discovery.docker "containers" {
+	host             = "unix:///var/run/docker.sock"
+	refresh_interval = "10s"
+}
+
+discovery.relabel "container_logs" {
+	targets = []
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		target_label  = "container"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+		target_label  = "compose_project"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		target_label  = "service"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_log_stream"]
+		target_label  = "stream"
+	}
+}
+
+loki.source.docker "containers" {
+	host          = "unix:///var/run/docker.sock"
+	targets       = discovery.docker.containers.targets
+	relabel_rules = discovery.relabel.container_logs.rules
+	labels        = {job = "docker"}
+	forward_to    = [loki.process.central.receiver]
+}
+
+// --------------------------------------------- nginx on the host, if it runs
+
+local.file_match "nginx" {
+	path_targets = [{
+		__path__ = "/var/log/nginx/*.log",
+		job      = "nginx",
+	}]
+}
+
+loki.source.file "nginx" {
+	targets    = local.file_match.nginx.targets
+	forward_to = [loki.process.central.receiver]
+}
+
+// --------------------- the systemd journal: sshd, sudo, Docker, kernel (OOM kills)
+
+loki.relabel "journal" {
+	forward_to = []
+
+	rule {
+		source_labels = ["__journal__systemd_unit"]
+		target_label  = "unit"
+	}
+
+	// One stream for all login sessions, not one per session.
+	rule {
+		source_labels = ["unit"]
+		regex         = "session-[0-9]+\\.scope"
+		target_label  = "unit"
+		replacement   = "session.scope"
+	}
+
+	rule {
+		source_labels = ["__journal_syslog_identifier"]
+		target_label  = "identifier"
+	}
+
+	rule {
+		source_labels = ["__journal_priority_keyword"]
+		target_label  = "level"
+	}
+}
+
+loki.source.journal "system" {
+	path          = "/var/log/journal"
+	max_age       = "12h"
+	relabel_rules = loki.relabel.journal.rules
+	labels        = {job = "journal"}
+	forward_to    = [loki.process.central.receiver]
+}
+
+// ==================================================================== metrics
+
+// ------------------------------------- the host: CPU, memory, disk, network
+
+prometheus.exporter.unix "host" {
+	procfs_path    = "/host/proc"
+	sysfs_path     = "/host/sys"
+	rootfs_path    = "/host/root"
+	udev_data_path = "/host/root/run/udev/data"
+}
+
+discovery.relabel "host" {
+	targets = prometheus.exporter.unix.host.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "node"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = sys.env("SERVER_NAME")
+	}
+}
+
+prometheus.scrape "host" {
+	targets         = discovery.relabel.host.output
+	scrape_interval = "30s"
+	forward_to      = [prometheus.remote_write.central.receiver]
+}
+
+// ----------------------------------------- containers: CPU, memory, network
+
+prometheus.exporter.cadvisor "containers" {
+	docker_host                  = "unix:///var/run/docker.sock"
+	docker_only                  = true
+	store_container_labels       = false
+	allowlisted_container_labels = [
+		"com.docker.compose.project",
+		"com.docker.compose.service",
+		"com.docker.compose.oneoff",
+	]
+	enabled_metrics = ["cpu", "memory", "network", "diskIO"]
+}
+
+discovery.relabel "containers" {
+	targets = prometheus.exporter.cadvisor.containers.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "cadvisor"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = sys.env("SERVER_NAME")
+	}
+}
+
+prometheus.scrape "containers" {
+	targets         = discovery.relabel.containers.output
+	scrape_interval = "30s"
+	forward_to      = [prometheus.relabel.containers.receiver]
+}
+
+prometheus.relabel "containers" {
+	forward_to = [prometheus.remote_write.central.receiver]
+
+	// One-off containers (docker compose run: migrations, seeding) come and go
+	// by design; keep them out of the metrics and the "container down" alert.
+	rule {
+		source_labels = ["container_label_com_docker_compose_oneoff"]
+		regex         = "True"
+		action        = "drop"
+	}
+
+	// Only what the dashboards and alerts use.
+	rule {
+		source_labels = ["__name__"]
+		regex         = "up|container_(last_seen|start_time_seconds|cpu_usage_seconds_total|memory_working_set_bytes|memory_rss|spec_memory_limit_bytes|network_(receive|transmit)_bytes_total|fs_(reads|writes)_bytes_total)"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["name"]
+		target_label  = "container"
+	}
+
+	rule {
+		source_labels = ["container_label_com_docker_compose_project"]
+		target_label  = "compose_project"
+	}
+
+	rule {
+		source_labels = ["container_label_com_docker_compose_service"]
+		target_label  = "service"
+	}
+
+	rule {
+		regex  = "name|container_label_.*"
+		action = "labeldrop"
+	}
+}

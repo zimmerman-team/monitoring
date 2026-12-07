@@ -1,0 +1,126 @@
+# The monitoring server: Grafana, Loki and Prometheus, for every project's servers.
+#
+# Run it through the Makefile (`make help`), not `docker compose` directly. The
+# Makefile picks the env file (.env, on the server /opt/monitoring/.env) and the
+# project name (monitoring).
+#
+# - Nothing here scrapes other servers. Each server runs the agent in agents/
+#   (Grafana Alloy), which pushes its logs to Loki and its metrics to Prometheus
+#   through the host's nginx, over HTTPS with that server's own credentials.
+#   The monitoring server runs the same agent for its own logs and metrics.
+# - Every port is published on 127.0.0.1 only; the host's nginx is the only way
+#   in (nginx/monitoring.conf). Docker's published ports bypass ufw.
+# - Sized for a small server (2 CPUs, 4 GB). Raise the memory limits and the
+#   retention in the env file when the server grows.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  grafana:
+    image: grafana/grafana:13.3.1
+    environment:
+      GF_SERVER_DOMAIN: ${MONITORING_DOMAIN:?}
+      GF_SERVER_ROOT_URL: https://${MONITORING_DOMAIN}/
+      # Only applies when Grafana creates its database, on the first start. To
+      # change the password later: make grafana-password
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?}
+      # Encrypts the secrets Grafana keeps in its database. Never change it once set.
+      GF_SECURITY_SECRET_KEY: ${GRAFANA_SECRET_KEY:?}
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SECURITY_X_XSS_PROTECTION: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # Read by provisioning/alerting/contact-points.yaml.
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:?}
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./config/grafana/dashboards:/etc/grafana/dashboards:ro
+    depends_on:
+      loki:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: ${GRAFANA_MEMORY_LIMIT:-1G}
+    logging: *logging
+
+  loki:
+    image: grafana/loki:3.7.10
+    command: ["-config.file=/etc/loki/config.yaml", "-config.expand-env=true"]
+    environment:
+      LOKI_RETENTION: ${LOKI_RETENTION:-30d}
+    ports:
+      # nginx sends the agents' pushes here (/loki/api/v1/push only).
+      - "127.0.0.1:3100:3100"
+    volumes:
+      - ./config/loki.yaml:/etc/loki/config.yaml:ro
+      - loki_data:/loki
+    healthcheck:
+      # The image has no shell or wget; the binary checks its own /ready.
+      test: ["CMD", "/usr/bin/loki", "-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: ${LOKI_MEMORY_LIMIT:-1G}
+    logging: *logging
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # Whichever limit is reached first.
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-90d}
+      - --storage.tsdb.retention.size=${PROMETHEUS_RETENTION_SIZE:-20GB}
+      # The agents push their metrics here (remote write) instead of being scraped.
+      - --web.enable-remote-write-receiver
+    ports:
+      # nginx sends the agents' pushes here (/api/v1/write only).
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: ${PROMETHEUS_MEMORY_LIMIT:-1G}
+    logging: *logging
+
+volumes:
+  grafana_data:
+  loki_data:
+  prometheus_data:
